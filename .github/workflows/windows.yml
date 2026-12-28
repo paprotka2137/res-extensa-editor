@@ -1,0 +1,124 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: dos2unix
+          pacboy: >-
+            gcc:p cmake:p ninja:p pkgconf:p
+            qt6-base:p sdl3:p libmad:p libvorbis:p libogg:p
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEDITOR_TESTS=ON
+          cmake --build build
+
+      - name: Package
+        run: windows/package.sh build res-extensa-editor
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: res-extensa-editor-windows
+          path: res-extensa-editor
+          if-no-files-found: error
+
+      - name: Gather test programs
+        run: mkdir tests-win && cp build/{gui,o2,o2_gui,spec}_test.exe /ucrt64/bin/Qt6Test.dll /ucrt64/share/qt6/plugins/platforms/qoffscreen.dll tests-win/
+
+      - name: Test
+        env:
+          SDL_AUDIODRIVER: dummy
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          mkdir -p out && build/make_song.exe out
+          song="$(ls -d out/game/Songs/Test/*)/demo.sm"
+          build/spec_test.exe >out/spec.txt 2>&1 &
+          spec=$!
+          build/roundtrip.exe "$song" >out/roundtrip.txt 2>&1 &
+          round=$!
+          build/o2_test.exe - out/game/Songs/O2/o2ma9001.ojn >out/o2.txt 2>&1 &
+          o2=$!
+          build/gui_test.exe "$song" out >out/gui.txt 2>&1 &
+          gui=$!
+          build/new_test.exe out/game "$(ls out/*.wav)" 150 0.35 out >out/new.txt 2>&1 &
+          new=$!
+          bad=0
+          for p in $spec $round $o2 $gui $new; do wait $p || bad=1; done
+          tail -n 2 out/spec.txt out/roundtrip.txt out/o2.txt out/gui.txt out/new.txt
+          grep -h "^FAIL" out/*.txt || true
+          exit $bad
+
+      # the packaged program by itself, on a real desktop and without MSYS2
+      - name: Start the package
+        shell: pwsh
+        run: |
+          $song = (Get-ChildItem out/game/Songs/Test -Recurse -Filter demo.sm).FullName
+          $p = Start-Process res-extensa-editor/res-extensa-editor.exe -ArgumentList "`"$song`"" -PassThru
+          Start-Sleep 12
+          $p.Refresh()
+          if ($p.HasExited) { throw "it quit with $($p.ExitCode)" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $r = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $b = New-Object System.Drawing.Bitmap $r.Width, $r.Height
+          [System.Drawing.Graphics]::FromImage($b).CopyFromScreen(0, 0, 0, 0, $b.Size)
+          $b.Save("$pwd/out/desktop.png")
+          "window: $($p.MainWindowTitle)"
+          if ($p.MainWindowTitle -notmatch 'demo|東方') { throw "the song isn't open" }
+          $p.CloseMainWindow() | Out-Null
+          if (-not $p.WaitForExit(10000)) { $p.Kill(); throw "it didn't close" }
+          if ($p.ExitCode) { throw "it quit with $($p.ExitCode)" }
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: tests
+          path: |
+            out/*.txt
+            out/*.png
+
+      # to run the tests somewhere else, next to the package
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-programs
+          retention-days: 7
+          path: tests-win
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: res-extensa-editor-windows
+          path: res-extensa-editor
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip=res-extensa-editor-${GITHUB_REF_NAME#v}-windows.zip
+          zip -qr "$zip" res-extensa-editor
+          gh release create "$GITHUB_REF_NAME" "$zip" --title "Res Extensa Editor ${GITHUB_REF_NAME#v}" --notes-file docs/release.md
