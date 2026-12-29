@@ -24,7 +24,9 @@
 #include <QWebSocket>
 #include <QWebSocketServer>
 #include <cmath>
+#include <deque>
 #include <functional>
+#include <memory>
 #include <random>
 
 static int gBad = 0;
@@ -59,7 +61,19 @@ class TestServer : public QObject
 		int id = 0, asked = 0;
 		QString name;
 		bool ready = false;
+		// what is on its way to this one. A connection keeps the order, and
+		// timers don't, so each of them sends what is first and not its own.
+		std::shared_ptr<std::deque<std::function<void()>>> out = std::make_shared<std::deque<std::function<void()>>>();
 	};
+	void later(Man* m, std::function<void()> f)
+	{
+		m->out->push_back(std::move(f));
+		QTimer::singleShot(delay, m->ws, [out = m->out] {
+			const auto next = std::move(out->front());
+			out->pop_front();
+			next();
+		});
+	}
 	QWebSocketServer server{ "test", QWebSocketServer::NonSecureMode };
 	QList<Man*> all;
 	double seq = 1000.;
@@ -84,7 +98,7 @@ class TestServer : public QObject
 				for (auto* to : people(m->room))
 					if (to->id == quint8(d[1]) && m->ready) {
 						d[1] = char(m->id);
-						QTimer::singleShot(delay, to->ws, [ws = to->ws, d] { ws->sendBinaryMessage(d); });
+						later(to, [ws = to->ws, d] { ws->sendBinaryMessage(d); });
 						return;
 					}
 			});
@@ -103,12 +117,12 @@ class TestServer : public QObject
 	void send(Man* m, const QJsonObject& o)
 	{
 		const QString s = QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact));
-		QTimer::singleShot(delay, m->ws, [ws = m->ws, s] { ws->sendTextMessage(s); });
+		later(m, [ws = m->ws, s] { ws->sendTextMessage(s); });
 	}
 	void refuse(Man* m, const char* why)
 	{
 		send(m, { { "t", "no" }, { "why", why } });
-		QTimer::singleShot(delay, m->ws, [ws = m->ws] { ws->close(); });
+		later(m, [ws = m->ws] { ws->close(); });
 	}
 	bool want(Man* m, int notFrom = 0)
 	{
@@ -537,6 +551,10 @@ main(int argc, char** argv)
 	}
 	server.delay = 0;
 	check(QString("%1 edits by three people at once").arg(edits), same({ &a, &b, &c }, 10000));
+	for (auto* e : all)
+		if (!e->d->waiting().isEmpty() || Song(e->d->file()) != Song(a.d->file()))
+			out << "      waiting " << e->d->waiting().size() << ", other than Ala's: " << (Song(e->d->file()) != Song(a.d->file()))
+				<< ", agreed other: " << (Song(e->d->agreed()) != Song(a.d->agreed())) << '\n';
 	if (!a.d->hasChart()) { // everybody deleted another one
 		Chart n;
 		n.stepsType = "kb7-single";
