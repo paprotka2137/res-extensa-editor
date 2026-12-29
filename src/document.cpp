@@ -19,7 +19,15 @@ Document::chart() const
 void
 Document::open(const Simfile& sf, const QString& path, bool dirty)
 {
+	shared_ = false;
+	waiting_.clear();
+	steps_.clear();
+	undone_.clear();
+	late_ = 0;
 	sf_ = sf;
+	for (auto& c : sf_.charts)
+		if (!c.uid)
+			c.uid = NewChartUid();
 	path_ = path;
 	open_ = true;
 	chart_ = 0;
@@ -116,6 +124,10 @@ Document::commit()
 	editing_ = false;
 	const int what = touched_;
 	touched_ = 0;
+	if (shared_) {
+		commitShared(what);
+		return;
+	}
 	if (!what)
 		return;
 	const bool onlyNotes = !(what & ~(NotesChanged | SelectionChanged));
@@ -151,6 +163,12 @@ Document::rollback()
 	const int what = touched_;
 	editing_ = false;
 	touched_ = 0;
+	if (shared_) {
+		chart_ = before_.chart;
+		sel_ = before_.sel;
+		rebase(what | SelectionChanged);
+		return;
+	}
 	apply(before_, what | SelectionChanged);
 }
 
@@ -170,7 +188,13 @@ Document::undo()
 {
 	if (editing_)
 		commit();
-	if (undo_.empty())
+	if (shared_ && !steps_.empty()) {
+		undone_.push_back(steps_.back());
+		steps_.pop_back();
+		send(undone_.back().back);
+		return;
+	}
+	if (shared_ || undo_.empty())
 		return;
 	const State s = undo_.back();
 	undo_.pop_back();
@@ -183,12 +207,196 @@ Document::redo()
 {
 	if (editing_)
 		commit();
-	if (redo_.empty())
+	if (shared_ && !undone_.empty()) {
+		steps_.push_back(undone_.back());
+		undone_.pop_back();
+		send(steps_.back().forth);
+		return;
+	}
+	if (shared_ || redo_.empty())
 		return;
 	const State s = redo_.back();
 	redo_.pop_back();
 	undo_.push_back({ sf_, chart_, sel_, s.label, state_ });
 	apply(s, Everything & ~FileChanged & ~RegionChanged);
+}
+
+QString
+Document::undoLabel() const
+{
+	return !canUndo() ? QString() : shared_ ? steps_.back().label : undo_.back().label;
+}
+
+QString
+Document::redoLabel() const
+{
+	return !canRedo() ? QString() : shared_ ? undone_.back().label : redo_.back().label;
+}
+
+// ----------------------------------------------------------------- together
+
+void
+Document::startShared()
+{
+	if (editing_)
+		commit();
+	if (shared_ || !open_)
+		return;
+	// steps of undo are whole songs until now, from now on what they changed
+	steps_.clear();
+	undone_.clear();
+	for (size_t i = 0; i < undo_.size(); i++) {
+		const Simfile& a = undo_[i].sf;
+		const Simfile& b = i + 1 < undo_.size() ? undo_[i + 1].sf : sf_;
+		steps_.push_back({ undo_[i].label, Diff(a, b), Diff(b, a) });
+	}
+	undo_.clear();
+	redo_.clear();
+	agreed_ = sf_;
+	waiting_.clear();
+	late_ = 0;
+	shared_ = true;
+	emit changed(InfoChanged);
+}
+
+void
+Document::stopShared()
+{
+	if (editing_)
+		commit();
+	if (!shared_)
+		return;
+	shared_ = false;
+	waiting_.clear();
+	Simfile at = sf_;
+	for (int n = 0; !steps_.empty() && n < 200; n++) {
+		Apply(at, steps_.back().back);
+		undo_.push_front({ at, chart_, {}, steps_.back().label, ++lastState_ });
+		steps_.pop_back();
+	}
+	steps_.clear();
+	undone_.clear();
+	redo_.clear();
+	agreed_ = Simfile();
+	emit changed(InfoChanged);
+}
+
+void
+Document::commitShared(int what)
+{
+	Step s{ before_.label, Diff(before_.sf, sf_), {} };
+	if (sf_.tag("MUSIC") != agreed_.tag("MUSIC")) {
+		// the name of the file with the music is this computer's own
+		agreed_.setTag("MUSIC", sf_.tag("MUSIC"));
+		state_ = ++lastState_;
+	}
+	if (s.forth.isEmpty()) {
+		if (what || late_)
+			rebase(what);
+		return;
+	}
+	s.back = Diff(sf_, before_.sf);
+	steps_.push_back(s);
+	if (steps_.size() > 1000)
+		steps_.pop_front();
+	undone_.clear();
+	waiting_.push_back({ ++lastPatch_, s.forth });
+	state_ = ++lastState_;
+	rebase(what);
+	emit localPatch(lastPatch_, s.forth);
+}
+
+void
+Document::send(const Patch& p)
+{
+	waiting_.push_back({ ++lastPatch_, p });
+	state_ = ++lastState_;
+	// show the chart it happens in
+	if (p.charts.size() == 1 && hasChart() && p.charts[0].uid != chart().uid)
+		for (int i = 0; i < sf_.charts.size(); i++)
+			if (sf_.charts[i].uid == p.charts[0].uid)
+				setChartIndex(i);
+	rebase(p.changes());
+	emit localPatch(lastPatch_, p);
+}
+
+void
+Document::applyShared(const Patch& p, quint64 id)
+{
+	if (!shared_)
+		return;
+	Apply(agreed_, p);
+	if (id && !waiting_.isEmpty() && waiting_.front().first == id) {
+		waiting_.pop_front(); // it is on screen already
+		return;
+	}
+	state_ = ++lastState_;
+	if (editing_)
+		late_ |= p.changes(); // shown when the edit is over
+	else
+		rebase(p.changes());
+}
+
+void
+Document::resync(const Simfile& agreed)
+{
+	if (!shared_)
+		return;
+	agreed_ = agreed;
+	// the name of the music is this computer's own
+	agreed_.setTag("MUSIC", sf_.tag("MUSIC"));
+	state_ = ++lastState_;
+	const int all = Everything & ~FileChanged & ~RegionChanged;
+	if (editing_)
+		late_ |= all;
+	else
+		rebase(all);
+}
+
+void
+Document::takeOver()
+{
+	for (const auto& w : waiting_)
+		Apply(agreed_, w.second);
+	waiting_.clear();
+}
+
+// The song on screen anew from what is agreed and what is on its way
+void
+Document::rebase(int what)
+{
+	what |= late_;
+	late_ = 0;
+	const quint32 uid = hasChart() ? chart().uid : 0;
+	const int cols = hasChart() ? chart().cols : 0;
+	sf_ = agreed_;
+	for (const auto& w : waiting_)
+		Apply(sf_, w.second);
+	int at = -1;
+	for (int i = 0; i < sf_.charts.size(); i++)
+		if (sf_.charts[i].uid == uid)
+			at = i;
+	if (at < 0) {
+		at = std::clamp(chart_, 0, std::max(0, int(sf_.charts.size()) - 1));
+		sel_.clear();
+		what |= ChartsChanged | NotesChanged | InfoChanged | SelectionChanged;
+	}
+	if (at != chart_ || (hasChart() && chart().cols != cols))
+		what |= ChartsChanged;
+	chart_ = at;
+	if (!sel_.isEmpty() && (what & NotesChanged)) {
+		QSet<qint64> there;
+		for (const auto& n : notes())
+			if (sel_.contains(NoteKey(n)))
+				there.insert(NoteKey(n));
+		if (there.size() != sel_.size()) {
+			sel_ = there;
+			what |= SelectionChanged;
+		}
+	}
+	if (what & TimingChanged)
+		timing_.build(sf_);
+	emit changed(what);
 }
 
 // -------------------------------------------------------------------- notes
@@ -776,6 +984,7 @@ Document::addChart(const Chart& c)
 {
 	begin(T("Nowy chart", "New chart"));
 	sf_.charts.push_back(c);
+	sf_.charts.back().uid = NewChartUid();
 	chart_ = int(sf_.charts.size()) - 1;
 	sel_.clear();
 	touch(ChartsChanged | NotesChanged | InfoChanged | SelectionChanged);

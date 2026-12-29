@@ -1,5 +1,6 @@
 // The open song: charts, undo, selection and the edits the tools are made of.
 #pragma once
+#include "patch.h"
 #include "simfile.h"
 #include <QObject>
 #include <QSet>
@@ -39,6 +40,7 @@ class Document : public QObject
 	bool isOpen() const { return open_; }
 	QString path() const { return path_; }
 	bool isDirty() const { return open_ && state_ != savedState_; }
+	quint64 state() const { return state_; } // another number after every change
 
 	void open(const Simfile& sf, const QString& path, bool dirty);
 	void close();
@@ -61,10 +63,10 @@ class Document : public QObject
 	// the notes as they were at begin()
 	const QVector<Note>& notesBefore() const;
 
-	bool canUndo() const { return !undo_.empty(); }
-	bool canRedo() const { return !redo_.empty(); }
-	QString undoLabel() const { return undo_.empty() ? QString() : undo_.back().label; }
-	QString redoLabel() const { return redo_.empty() ? QString() : redo_.back().label; }
+	bool canUndo() const { return shared_ ? !steps_.empty() : !undo_.empty(); }
+	bool canRedo() const { return shared_ ? !undone_.empty() : !redo_.empty(); }
+	QString undoLabel() const;
+	QString redoLabel() const;
 	void undo();
 	void redo();
 
@@ -124,8 +126,26 @@ class Document : public QObject
 	int addChart(const Chart& c);
 	void removeChart(int i);
 
+	// ---- charting together. The room puts everybody's patches in one order;
+	// `agreed` is the song after all of them so far. What is on screen is that
+	// plus the patches of this computer the room hasn't sent back yet, so
+	// everyone ends up with the same song. Undo takes back only what was done
+	// here.
+	bool isShared() const { return shared_; }
+	void startShared(); // the song as it is now
+	void stopShared(); // it stays open as a song of one's own
+	const Simfile& agreed() const { return agreed_; }
+	// from the room: id is the one given to localPatch, or 0 for somebody else's
+	void applyShared(const Patch& p, quint64 id);
+	// the room's song after the connection was lost for a while
+	void resync(const Simfile& agreed);
+	// nobody else is left in the room: what is on screen is the song
+	void takeOver();
+	QVector<QPair<quint64, Patch>> waiting() const { return waiting_; }
+
   signals:
 	void changed(int what);
+	void localPatch(quint64 id, const Patch& p);
 
   private:
 	struct State
@@ -136,8 +156,16 @@ class Document : public QObject
 		QString label;
 		quint64 id;
 	};
+	struct Step
+	{
+		QString label;
+		Patch forth, back;
+	};
 	void apply(const State& s, int what);
 	void touch(int what);
+	void commitShared(int what);
+	void send(const Patch& p);
+	void rebase(int what);
 
 	Simfile sf_;
 	Timing timing_;
@@ -151,4 +179,11 @@ class Document : public QObject
 	bool editing_ = false;
 	int touched_ = 0;
 	quint64 state_ = 1, savedState_ = 1, lastState_ = 1;
+
+	bool shared_ = false;
+	Simfile agreed_;
+	QVector<QPair<quint64, Patch>> waiting_;
+	std::deque<Step> steps_, undone_;
+	quint64 lastPatch_ = 0;
+	int late_ = 0; // changes that came in the middle of an edit
 };

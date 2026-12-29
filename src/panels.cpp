@@ -69,6 +69,16 @@ Row(std::initializer_list<QWidget*> l)
 	return h;
 }
 
+// Somebody else's change must not wipe what is being typed here
+bool
+Typing(const Document* doc, const QWidget* w)
+{
+	auto* e = qobject_cast<const QLineEdit*>(w);
+	if (!e)
+		e = w->findChild<const QLineEdit*>();
+	return doc->isShared() && w->hasFocus() && e && e->isModified();
+}
+
 int
 BeatRow(double row)
 {
@@ -249,7 +259,8 @@ SyncPanel::refresh()
 {
 	filling_ = true;
 	const auto& f = doc_->file();
-	offset_->setValue(f.offset);
+	if (!Typing(doc_, offset_))
+		offset_->setValue(f.offset);
 	QString t = Style::number(f.bpms.isEmpty() ? 120. : f.bpms[0].bpm, 3) + " BPM";
 	if (f.bpms.size() > 1)
 		t += T(" + zmiany", " + changes");
@@ -456,12 +467,14 @@ TempoPanel::refresh()
 		return;
 	shownRow_ = r;
 	where_->setText(T("Takt %1", "Measure %1").arg(Place(r)));
-	bpm_->setValue(doc_->timing().bpmAt(r));
+	if (!Typing(doc_, bpm_))
+		bpm_->setValue(doc_->timing().bpmAt(r));
 	double s = 0.;
 	for (const auto& p : doc_->file().stops)
 		if (p.row == r)
 			s = p.sec;
-	stop_->setValue(s);
+	if (!Typing(doc_, stop_))
+		stop_->setValue(s);
 	bool has = false;
 	for (const auto& b : doc_->file().bpms)
 		has = has || (b.row == r && r > 0);
@@ -639,14 +652,17 @@ SongPanel::refresh()
 	const auto& f = doc_->file();
 	for (const auto& [tag, e] : edits_) {
 		const QString t = f.tag(QLatin1String(tag));
-		if (e->text() != t)
+		if (e->text() != t && !Typing(doc_, e))
 			e->setText(t);
 	}
-	total_->setText(f.tag("TOTAL"));
+	if (!Typing(doc_, total_))
+		total_->setText(f.tag("TOTAL"));
 	const int i = rank_->findData(f.tag("JUDGERANK").trimmed());
 	rank_->setCurrentIndex(std::max(0, i));
-	sampleStart_->setValue(f.tag("SAMPLESTART").toDouble());
-	sampleLen_->setValue(f.tag("SAMPLELENGTH").toDouble());
+	if (!Typing(doc_, sampleStart_))
+		sampleStart_->setValue(f.tag("SAMPLESTART").toDouble());
+	if (!Typing(doc_, sampleLen_))
+		sampleLen_->setValue(f.tag("SAMPLELENGTH").toDouble());
 	setEnabled(doc_->isOpen());
 	// an .ojn has no place for these
 	const bool all = !f.o2;
@@ -789,8 +805,9 @@ ChartPanel::refresh()
 	list_->setCurrentRow(doc_->hasChart() ? doc_->chartIndex() : -1);
 	const auto& c = doc_->chart();
 	diff_->setCurrentText(c.difficulty);
-	meter_->setValue(c.meter);
-	if (name_->text() != c.description)
+	if (!Typing(doc_, meter_))
+		meter_->setValue(c.meter);
+	if (name_->text() != c.description && !Typing(doc_, name_))
 		name_->setText(c.description);
 	for (QWidget* w : { static_cast<QWidget*>(diff_), static_cast<QWidget*>(meter_), static_cast<QWidget*>(name_) })
 		w->setEnabled(doc_->isOpen() && doc_->hasChart());

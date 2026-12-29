@@ -27,7 +27,7 @@ jobs:
           install: dos2unix
           pacboy: >-
             gcc:p cmake:p ninja:p pkgconf:p
-            qt6-base:p sdl3:p libmad:p libvorbis:p libogg:p
+            qt6-base:p qt6-websockets:p sdl3:p libmad:p libvorbis:p libogg:p
 
       - name: Build
         run: |
@@ -44,7 +44,7 @@ jobs:
           if-no-files-found: error
 
       - name: Gather test programs
-        run: mkdir tests-win && cp build/{gui,o2,o2_gui,spec}_test.exe /ucrt64/bin/Qt6Test.dll /ucrt64/share/qt6/plugins/platforms/qoffscreen.dll tests-win/
+        run: mkdir tests-win && cp build/{gui,o2,o2_gui,spec,patch,room}_test.exe /ucrt64/bin/Qt6Test.dll /ucrt64/share/qt6/plugins/platforms/qoffscreen.dll tests-win/
 
       - name: Test
         env:
@@ -63,9 +63,13 @@ jobs:
           gui=$!
           build/new_test.exe out/game "$(ls out/*.wav)" 150 0.35 out >out/new.txt 2>&1 &
           new=$!
+          build/patch_test.exe 200 >out/patch.txt 2>&1 &
+          patch=$!
+          build/room_test.exe "$song" "$(ls out/*.wav)" out >out/room.txt 2>&1 &
+          room=$!
           bad=0
-          for p in $spec $round $o2 $gui $new; do wait $p || bad=1; done
-          tail -n 2 out/spec.txt out/roundtrip.txt out/o2.txt out/gui.txt out/new.txt
+          for p in $spec $round $o2 $gui $new $patch $room; do wait $p || bad=1; done
+          tail -n 2 out/spec.txt out/roundtrip.txt out/o2.txt out/gui.txt out/new.txt out/patch.txt out/room.txt
           grep -h "^FAIL" out/*.txt || true
           exit $bad
 

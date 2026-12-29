@@ -1,0 +1,19 @@
+# The server of the rooms in the Res Extensa Editor, a Cloudflare Worker.
+#   npx wrangler dev --port 8790     runs it on this computer; node test.mjs tests it
+#   npx wrangler deploy              puts it on the internet
+# The editor uses another server when "rooms" in its settings or EDITOR_ROOMS in
+# the environment says so, for example ws://127.0.0.1:8790.
+name = "res-extensa-rooms"
+main = "src/rooms.js"
+compatibility_date = "2025-10-01"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "rooms.res-extensa.party", custom_domain = true }]
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]

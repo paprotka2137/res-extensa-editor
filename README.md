@@ -6,7 +6,7 @@ changes nothing in the game. The window is in English or Polish.
 
 [Po polsku](README.pl.md)
 
-![The editor with a spectrogram behind the notes](docs/editor.png)
+![Two people editing a chart together](docs/editor.png)
 
 ## Windows
 
@@ -22,7 +22,7 @@ else too; then pick the folder once in File > The game's Songs folder.
     ./edytor.sh chart.sm         # a chart, .ojn too
     ./edytor.sh --menu           # adds it to the application menu
 
-It needs cmake, a C++20 compiler, Qt 6, SDL3, libmad and libvorbis. Sound files
+It needs cmake, a C++20 compiler, Qt 6 with WebSockets, SDL3, libmad and libvorbis. Sound files
 other than mp3, ogg and wav also need ffmpeg, on Windows as well.
 
 ## A new chart, step by step
@@ -36,11 +36,28 @@ other than mp3, ogg and wav also need ffmpeg, on Windows as well.
    BPM again: it changes only from there on.
 4. Draw: a click puts a note, a drag makes a hold, the right button erases.
    F1 shows all keys. F7 swaps the waveform behind the notes for a spectrogram,
-   with the bass on the left and the highs on the right.
+   with the bass on the left and the highs on the right. F8 shows a second
+   waveform beside the lanes, Shift+F7 a spectrogram: drag them to move them,
+   drag the outer edge to resize them.
 5. Chords of holds in waves: the wave tool (A), dragged along the lanes. Full
    holds: select notes and press Shift+H.
 6. Ctrl+S. In the game's song list Ctrl+Q adds a new song and Ctrl+Shift+R loads
    a changed one again.
+
+## Charting together
+
+Up to 8 people edit the same chart live over the internet. Open a song, pick the
+**Together** page (Shift+M) and **Create a room**, then give the others the code.
+Whoever types it in gets the chart and its music, as a new song in their game.
+
+- You see where the others are, their cursors, and the notes they put down.
+  **Go to this person** takes you to the place they are editing.
+- Undo takes back only your own changes, and everyone saves the chart on their own
+  computer with Ctrl+S.
+- When the connection breaks, go on editing: the editor connects again and sends
+  what you did meanwhile.
+- The room is there as long as somebody is in it. The server only passes messages
+  on, charts and music are not stored there.
 
 The last 20 versions of every chart and unsaved work are kept in
 `%APPDATA%\res-extensa\res-extensa-editor` on Windows and in
@@ -64,6 +81,12 @@ The last 20 versions of every chart and unsaved work are kept in
     tests/run_gui.sh demo/game/Songs/Test/*/demo.sm
     build/o2_test - demo/game/Songs/O2/*.ojn    # open, save, compare
     build/spec_test
+    build/patch_test                            # many people edit at once
+    build/room_test chart.sm music.wav out      # three editors in a room
+
+`src/patch.cpp` is what an edit looks like on its way to the others, `src/room.cpp`
+the connection, and `server/` the rooms: a small Cloudflare Worker that keeps
+everybody's edits in one order.
 
 `.github/workflows/windows.yml` builds the Windows version in MSYS2 (UCRT64) and
 runs the tests there; `windows/package.sh` adds the libraries.

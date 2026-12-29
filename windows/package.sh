@@ -6,11 +6,12 @@ build=$1 out=$2
 here=$(dirname "$(readlink -f "$0")")
 plugins=$MINGW_PREFIX/share/qt6/plugins
 rm -rf "$out"
-mkdir -p "$out/platforms" "$out/imageformats" "$out/licenses"
+mkdir -p "$out/platforms" "$out/imageformats" "$out/tls" "$out/licenses"
 cp "$build/res-extensa-editor.exe" "$out/"
 strip "$out/res-extensa-editor.exe"
 cp "$plugins/platforms/qwindows.dll" "$out/platforms/"
 cp "$plugins/imageformats/qjpeg.dll" "$out/imageformats/"
+cp "$plugins/tls/qschannelbackend.dll" "$out/tls/" # rooms: wss with what Windows has
 
 # every library from MSYS2 that one of these files needs; the rest is Windows
 dlls=$(ldd "$out"/*.exe "$out"/*/*.dll | awk -v p="$MINGW_PREFIX/" 'index($3, p) == 1 { print $3 }' | sort -u)

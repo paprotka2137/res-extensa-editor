@@ -20,7 +20,7 @@ zadziała, tylko raz wskaż folder gry: Plik > Folder Songs gry.
     ./edytor.sh --menu           # dodaje program do menu systemu
 
 Za pierwszym razem (i po zmianie kodu) skrypt sam kompiluje program. Potrzebne
-są: cmake, kompilator C++20, Qt 6, SDL3, libmad, libvorbis. Do plików innych
+są: cmake, kompilator C++20, Qt 6 z WebSockets, SDL3, libmad, libvorbis. Do plików innych
 niż mp3, ogg i wav także ffmpeg.
 
 ## Nowy chart krok po kroku
@@ -42,6 +42,9 @@ niż mp3, ogg i wav także ffmpeg.
    nuty i Shift+H, będą trzymane do następnej nuty w torze.
    F7 zmienia waveform za nutami na spektrogram: bas po lewej, góra pasma po
    prawej, a każdy dźwięk zaczyna się na swojej linii.
+   F8 pokazuje i chowa drugi waveform obok torów, a Shift+F7 spektrogram.
+   Przeciągnij pasek, żeby go przesunąć, a za zewnętrzny brzeg, żeby zmienić
+   szerokość.
 6. Ctrl+S. W grze, na liście utworów, Ctrl+Q dodaje nowy utwór, a
    Ctrl+Shift+R wczytuje na nowo zmieniony. Gra pamięta starą wersję, więc
    Ctrl+Shift+R jest potrzebne także po jej restarcie.
@@ -64,6 +67,20 @@ niż mp3, ogg i wav także ffmpeg.
 - Takty o innej długości niż 4/4 zostają w pliku, ale numery taktów i linie
   w edytorze liczą po 4/4.
 
+## Edytowanie razem
+
+Do 8 osób edytuje ten sam chart na żywo przez internet. Otwórz utwór, wybierz
+zakładkę **Razem** (Shift+M) i **Utwórz pokój**, a potem podaj innym kod. Kto go
+wpisze, dostaje chart razem z muzyką jako nowy utwór w swojej grze.
+
+- Widać, gdzie są inni, ich kursory i nuty, które stawiają. **Idź do tej osoby**
+  przenosi tam, gdzie ona teraz edytuje.
+- Cofnij cofa tylko twoje zmiany, a każdy zapisuje chart u siebie przez Ctrl+S.
+- Gdy połączenie się zerwie, edytuj dalej: edytor sam połączy się ponownie i wyśle
+  to, co zrobiłeś w tym czasie.
+- Pokój istnieje, dopóki ktoś w nim jest. Serwer tylko przekazuje wiadomości,
+  chartów ani muzyki nie zapisuje.
+
 Kopie poprzednich wersji (20 na chart) i autozapis leżą w
 `~/.local/share/res-extensa/res-extensa-editor/`, a na Windowsie w
 `%APPDATA%\res-extensa\res-extensa-editor\`.
@@ -76,6 +93,8 @@ Kopie poprzednich wersji (20 na chart) i autozapis leżą w
     build/roundtrip Songs/...            # wczytaj, zapisz, porównaj
     build/o2_test - Songs/.../*.ojn       # to samo dla O2Jam
     build/tempo_bench lista.tsv          # szukanie BPM na znanych utworach
+    build/patch_test                     # wiele osób edytuje naraz
+    build/room_test chart.sm muzyka.wav wynik   # trzy edytory w pokoju
 
 - `src/tempo.cpp` szuka BPM i offsetu, `src/audiofile.cpp` dekoduje muzykę
   z tymi samymi czasami próbek co gra (mp3 przez libmad, bez poprawki na
@@ -86,6 +105,9 @@ Kopie poprzednich wersji (20 na chart) i autozapis leżą w
   gra; `src/o2dialog.cpp` to okno eksportu.
 - `src/simfile.cpp` czyta i zapisuje charty, `src/document.cpp` trzyma chart
   i cofanie, `src/canvas.cpp` rysuje pole i obsługuje myszkę.
+- `src/patch.cpp` to zmiana w drodze do innych, `src/room.cpp` połączenie,
+  a `server/` pokoje: mały Cloudflare Worker, który układa zmiany wszystkich
+  w jednej kolejności (`node server/test.mjs`).
 - Wersję na Windowsa buduje `.github/workflows/windows.yml` w MSYS2 (UCRT64),
   a `windows/package.sh` dokłada do niej biblioteki.
 

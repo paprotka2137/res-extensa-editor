@@ -16,6 +16,7 @@
 #include <QStyleFactory>
 #include <QTest>
 #include <QTextStream>
+#include <QToolButton>
 #include <QWheelEvent>
 #include <cmath>
 
@@ -148,6 +149,116 @@ main(int argc, char** argv)
 		t.c->setTool(Canvas::Tool::Pen);
 		w.resize(1360, 880);
 		t.settle(100);
+	}
+
+	// the second waveform, beside the lanes
+	{
+		const auto lanesFrom = [&] { return t.c->pointAt(0, 0).x() - t.c->view().laneWidth / 2.; };
+		const auto lanesTo = [&] { return t.c->pointAt(0, 6).x() + t.c->view().laneWidth / 2.; };
+		const auto strip = [&](int i = Canvas::WaveStrip) { return t.c->stripRect(i); };
+		const auto grab = [&] { return strip().center().toPoint(); };
+		const QString notes = t.list();
+		const QRectF r0 = strip();
+		CHECK("a second waveform stands right of the lanes, the first one stays",
+			  t.c->view().waveform && r0.width() >= 100. && r0.left() > lanesTo());
+		const double field = lanesFrom();
+		t.drag(grab(), grab() + QPoint(30, 40));
+		CHECK("a drag moves it by " + QString::number(strip().left() - r0.left()),
+			  std::abs(strip().left() - r0.left() - 30.) <= 1. && lanesFrom() == field);
+		t.drag(grab(), grab() - QPoint(120, 0));
+		CHECK("it doesn't cover the lanes", strip().left() > lanesTo() && strip().left() < r0.left() + 5.);
+		t.drag(grab(), QPoint(60, 300));
+		CHECK("it can go to the left of them", strip().right() < lanesFrom() - 60. && strip().left() >= 0.);
+		t.shot("1-side-left");
+		const QRectF r1 = strip();
+		t.drag(QPoint(int(r1.left()) + 1, 300), QPoint(int(r1.left()) + 31, 300));
+		CHECK("its edge changes the width by " + QString::number(strip().width() - r1.width()),
+			  std::abs(strip().width() - r1.width() + 30.) <= 2. && strip().right() == r1.right());
+		t.drag(grab(), QPoint(int(lanesTo()) + 70, 300));
+		CHECK("and back to the right", strip().left() > lanesTo());
+		CHECK("no note has changed", t.list() == notes && !t.d->canUndo());
+		t.drag(grab(), QPoint(60, 300));
+		{
+			app.setQuitOnLastWindowClosed(false);
+			w.close();
+			MainWindow second;
+			const auto &a = second.canvas()->view().strips[Canvas::WaveStrip], &b = t.c->view().strips[Canvas::WaveStrip];
+			CHECK("its place is remembered", a.on && a.left && a.gap == b.gap && a.width == b.width);
+			w.show();
+			(void)QTest::qWaitForWindowExposed(&w);
+		}
+		t.drag(grab(), QPoint(int(lanesTo()) + 70, 300));
+		t.key(Qt::Key_F8);
+		CHECK("F8 hides it", strip().isEmpty() && t.c->view().waveform);
+		t.shot("1-side-off");
+		t.key(Qt::Key_F8);
+		CHECK("and shows it again", !strip().isEmpty());
+		for (const int width : { 1000, 1093, 1360 }) {
+			w.resize(width, 880);
+			t.settle(60);
+			CHECK("everything fits in a window of " + QString::number(width) + ": lanes of " +
+					QString::number(t.c->pointAt(0, 1).x() - t.c->pointAt(0, 0).x()),
+				  t.c->pointAt(0, 1).x() - t.c->pointAt(0, 0).x() >= 30. && strip().left() > t.c->pointAt(0, 6).x() &&
+					strip().right() < t.c->width() - 86.);
+			t.shot(QStringLiteral("1-side-%1").arg(width));
+		}
+	}
+
+	// the spectrogram beside the lanes, shown and hidden on its own
+	{
+		constexpr int kWave = Canvas::WaveStrip, kSpec = Canvas::SpectrumStrip;
+		const auto strip = [&](int i) { return t.c->stripRect(i); };
+		const auto grab = [&](int i) { return strip(i).center().toPoint(); };
+		const auto lanesFrom = [&] { return t.c->pointAt(0, 0).x() - 20.; };
+		const auto lanesTo = [&] { return t.c->pointAt(0, 6).x() + 20.; };
+		QToolButton* button = nullptr;
+		for (auto* b : w.findChildren<QToolButton*>())
+			if (b->toolTip().contains("Shift + F7"))
+				button = b;
+		CHECK("there is a button for it", button && button->isVisible() && !button->isChecked() && strip(kSpec).isEmpty());
+		CHECK("not counted yet", !t.c->spectrogram());
+		const QRectF wave = strip(kWave);
+		clock.start();
+		button->click();
+		while (!t.c->spectrogram() && clock.elapsed() < 20000)
+			QTest::qWait(5);
+		CHECK("the button shows it, both waveforms stay",
+			  t.c->spectrogram() && strip(kSpec).width() >= 100. && strip(kSpec).right() < lanesFrom() && strip(kWave) == wave &&
+				t.c->view().waveform && !t.c->view().spectrogram);
+		t.shot("1-spectrum-beside");
+		t.drag(grab(kSpec), QPoint(int(lanesTo()) + 60, 300));
+		CHECK("it can stand on the side of the waveform, nearer to the lanes",
+			  strip(kSpec).left() > lanesTo() && strip(kWave).left() >= strip(kSpec).right() + 8. && strip(kWave).right() < t.c->width() - 86.);
+		t.shot("1-spectrum-right");
+		t.drag(grab(kSpec), grab(kWave) + QPoint(40, 0));
+		CHECK("or behind it", strip(kWave).left() > lanesTo() && strip(kSpec).left() >= strip(kWave).right() + 8. && strip(kSpec).right() < t.c->width() - 86.);
+		t.drag(grab(kWave), QPoint(100, 300));
+		t.drag(grab(kSpec), QPoint(20, 300));
+		CHECK("and both on the left", strip(kSpec).left() >= 0. && strip(kWave).left() >= strip(kSpec).right() + 8. && strip(kWave).right() < lanesFrom());
+		t.shot("1-spectrum-left");
+		t.drag(grab(kWave), QPoint(int(lanesTo()) + 90, 300));
+		w.resize(1000, 700);
+		t.settle(60);
+		CHECK("both fit in a small window", strip(kSpec).left() >= 0. && strip(kSpec).right() < lanesFrom() && strip(kWave).left() > lanesTo() - 10. && strip(kWave).right() < t.c->width() - 86.);
+		t.shot("1-spectrum-1000");
+		w.resize(1360, 880);
+		t.settle(60);
+		const auto* had = t.c->spectrogram();
+		t.key(Qt::Key_F7, Qt::ShiftModifier);
+		CHECK("Shift + F7 hides it", strip(kSpec).isEmpty() && !button->isChecked() && !strip(kWave).isEmpty() && t.c->view().waveform);
+		button->click();
+		CHECK("and it comes back without counting again", !strip(kSpec).isEmpty() && t.c->spectrogram() == had);
+		{
+			MainWindow second;
+			CHECK("remembered", second.canvas()->view().strips[kSpec].on);
+		}
+		button->click();
+		CHECK("the button hides it", strip(kSpec).isEmpty());
+		CHECK("opens the song once more", w.openPath(song) && !t.c->spectrogram());
+		while ((!t.c->analysis() || t.c->analysis()->onsets.empty()) && clock.elapsed() < 30000)
+			QTest::qWait(20);
+		t.c->seekRow(192 * 12);
+		t.settle();
 	}
 
 	// the spectrogram and the waveform take turns

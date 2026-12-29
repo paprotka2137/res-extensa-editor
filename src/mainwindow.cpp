@@ -4,6 +4,7 @@
 #include "o2dialog.h"
 #include "o2jam.h"
 #include "style.h"
+#include "together.h"
 
 #include <QAbstractButton>
 #include <QAbstractSpinBox>
@@ -42,9 +43,11 @@
 #include <QToolButton>
 #include <QUrl>
 #include <cmath>
+#include <functional>
 
 namespace {
 const char* const kAppName = "Res Extensa Editor";
+const char* const kStripKeys[Canvas::kStrips] = { "view/sideWave", "view/sideSpectrum" };
 const std::vector<double> kRates{ 0.25, 0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9,
 								  1.,	1.1, 1.2, 1.25, 1.5, 2. };
 
@@ -149,6 +152,26 @@ MainWindow::MainWindow()
 	});
 	connect(sync_, &SyncPanel::message, this, &MainWindow::say);
 
+	connect(together_, &TogetherPanel::message, this, &MainWindow::say);
+	connect(together_, &TogetherPanel::createAsked, this, &MainWindow::createRoom);
+	connect(together_, &TogetherPanel::joinAsked, this, &MainWindow::joinRoom);
+	connect(room_, &Room::said, this, &MainWindow::say);
+	connect(room_, &Room::failed, this, [this](const QString& why) {
+		say(why);
+		QMessageBox::warning(this, kAppName, why);
+	});
+	connect(room_, &Room::songArrived, this, &MainWindow::songArrived);
+	connect(room_, &Room::musicProgress, together_, &TogetherPanel::setMusicPart);
+	connect(room_, &Room::musicArrived, this, &MainWindow::openArrived);
+	connect(room_, &Room::changed, this, &MainWindow::showPlace);
+	connect(canvas_, &Canvas::pointed, this, &MainWindow::showPlace);
+	connect(canvas_, &Canvas::moved, this, &MainWindow::showPlace);
+	connect(canvas_, &Canvas::playChanged, this, &MainWindow::showPlace);
+	connect(&doc_, &Document::changed, this, [this](int what) {
+		if (what & (Document::ChartsChanged | Document::FileChanged))
+			showPlace();
+	});
+
 	QSettings s;
 	Canvas::View view;
 	view.downscroll = s.value("view/downscroll", true).toBool();
@@ -158,6 +181,15 @@ MainWindow::MainWindow()
 	view.colorByRhythm = s.value("view/rhythm", false).toBool();
 	view.minimap = s.value("view/minimap", true).toBool();
 	view.laneWidth = s.value("view/laneWidth", 54).toInt();
+	for (int i = 0; i < Canvas::kStrips; i++) {
+		auto& strip = view.strips[i];
+		const QString key = kStripKeys[i];
+		strip.on = s.value(key, strip.on).toBool();
+		strip.left = s.value(key + "Left", strip.left).toBool();
+		strip.gap = s.value(key + "Gap", strip.gap).toInt();
+		strip.width = s.value(key + "Width", strip.width).toInt();
+	}
+	view.inner = std::clamp(s.value("view/innerStrip", view.inner).toInt(), 0, Canvas::kStrips - 1);
 	canvas_->setView(view);
 	canvas_->setZoom(s.value("view/zoom", 520.).toDouble());
 	canvas_->setSnap(s.value("snap", 16).toInt());
@@ -181,6 +213,8 @@ MainWindow::MainWindow()
 	timeBased_->setChecked(view.timeBased);
 	waveform_->setChecked(view.waveform);
 	spectrogram_->setChecked(view.spectrogram);
+	for (int i = 0; i < Canvas::kStrips; i++)
+		strips_[i]->setChecked(view.strips[i].on);
 	rhythm_->setChecked(view.colorByRhythm);
 	minimap_->setChecked(view.minimap);
 	applyVolumes();
@@ -225,14 +259,19 @@ MainWindow::buildSide()
 	tabs_->addTab("Tempo");
 	tabs_->addTab(T("Utwór", "Song"));
 	tabs_->addTab(T("Charty", "Charts"));
+	tabs_->addTab(T("Razem", "Together"));
 	v->addWidget(tabs_);
 	pages_ = new QStackedWidget;
 	sync_ = new SyncPanel(&doc_, canvas_);
 	tempo_ = new TempoPanel(&doc_, canvas_);
 	song_ = new SongPanel(&doc_, canvas_);
 	charts_ = new ChartPanel(&doc_, canvas_);
+	room_ = new Room(&doc_, this);
+	canvas_->setRoom(room_);
+	together_ = new TogetherPanel(&doc_, canvas_, room_);
 	for (QWidget* p : { static_cast<QWidget*>(sync_), static_cast<QWidget*>(tempo_),
-						static_cast<QWidget*>(song_), static_cast<QWidget*>(charts_) }) {
+						static_cast<QWidget*>(song_), static_cast<QWidget*>(charts_),
+						static_cast<QWidget*>(together_) }) {
 		auto* a = new QScrollArea;
 		a->setWidgetResizable(true);
 		a->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -391,6 +430,10 @@ MainWindow::buildBar()
 	h->addWidget(loop_);
 	h->addStretch(1);
 
+	spectrumButton_ = BarButton("spectrum",
+								T("Pokaż / schowaj spektrogram obok torów (Shift + F7)", "Show / hide the spectrogram beside the lanes (Shift + F7)"),
+								true);
+	h->addWidget(spectrumButton_);
 	noteTick_ = BarButton("note", T("Tik na nutach (F4)", "Tick on notes (F4)"), true);
 	beatTick_ = BarButton("beat", T("Tik na beatach (F3)", "Tick on beats (F3)"), true);
 	connect(noteTick_, &QToolButton::toggled, this, [this](bool on) { player_.setNoteTick(on); });
@@ -523,14 +566,16 @@ MainWindow::buildMenus()
 		});
 
 	auto* view = menuBar()->addMenu(T("&Widok", "&View"));
-	auto toggle = [&](const QString& text, bool Canvas::View::*field, const char* key) {
+	// field: a member of the view, or a function that gives one of its parts
+	auto toggle = [&](const QString& text, auto field, const char* key) {
 		auto* a = view->addAction(text);
 		a->setCheckable(true);
 		connect(a, &QAction::toggled, this, [this, field, key](bool on) {
 			auto v = canvas_->view();
-			if (v.*field == on)
+			bool& now = std::invoke(field, v);
+			if (now == on)
 				return;
-			v.*field = on;
+			now = on;
 			canvas_->setView(v);
 			QSettings().setValue(key, on);
 		});
@@ -553,6 +598,22 @@ MainWindow::buildMenus()
 		if (on)
 			spectrogram_->setChecked(false);
 	});
+	auto strip = [](int i) {
+		return [i](Canvas::View& v) -> bool& { return v.strips[i].on; };
+	};
+	auto* wave = strips_[Canvas::WaveStrip] =
+	  toggle(T("Drugi waveform obok torów (przesuwa się go myszką)", "Second waveform beside the lanes (drag it to move it)"),
+			 strip(Canvas::WaveStrip), kStripKeys[Canvas::WaveStrip]);
+	wave->setShortcut(QKeySequence("F8"));
+	auto* spectrum = strips_[Canvas::SpectrumStrip] =
+	  toggle(T("Spektrogram obok torów (przesuwa się go myszką)", "Spectrogram beside the lanes (drag it to move it)"),
+			 strip(Canvas::SpectrumStrip), kStripKeys[Canvas::SpectrumStrip]);
+	spectrum->setShortcut(QKeySequence("Shift+F7"));
+	connect(spectrum, &QAction::toggled, this, [this](bool on) {
+		spectrumButton_->setChecked(on);
+		loadSpectrogram();
+	});
+	connect(spectrumButton_, &QToolButton::toggled, spectrum, &QAction::setChecked);
 	rhythm_ = toggle(T("Kolory nut według rytmu", "Colour notes by rhythm"),
 					 &Canvas::View::colorByRhythm, "view/rhythm");
 	minimap_ = toggle(T("Podgląd całego chartu", "Overview of the whole chart"),
@@ -608,6 +669,8 @@ MainWindow::buildMenus()
 	add(chart, T("Panel tempa", "Tempo panel"), QKeySequence("Shift+T"), [this] { showPage(1); });
 	add(chart, T("Dane utworu", "Song details"), QKeySequence("Shift+P"), [this] { showPage(2); });
 	add(chart, T("Dane chartów", "Chart details"), QKeySequence("Shift+C"), [this] { showPage(3); });
+	chart->addSeparator();
+	add(chart, T("Edytuj z innymi…", "Chart with others…"), QKeySequence("Shift+M"), [this] { showPage(4); });
 
 	auto* help = menuBar()->addMenu(T("Pomo&c", "&Help"));
 	add(help, T("Skróty i myszka", "Keys and mouse"), QKeySequence("F1"), [this] { showHelp(); });
@@ -1040,7 +1103,7 @@ MainWindow::loadMusic()
 void
 MainWindow::loadSpectrogram()
 {
-	if (!canvas_->view().spectrogram || !audio_ || spectrogramId_ == loadId_)
+	if (!canvas_->view().wantsSpectrogram() || !audio_ || spectrogramId_ == loadId_)
 		return;
 	const quint64 id = spectrogramId_ = loadId_;
 	auto* t = QThread::create([this, id, audio = audio_, cancel = cancel_] {
@@ -1209,9 +1272,134 @@ MainWindow::exportOjn()
 {
 	if (!doc_.isOpen())
 		return;
-	O2ExportDialog d(doc_, this);
+	// a copy, others may change the song while the window is open
+	Document now;
+	now.open(doc_.file(), doc_.path(), false);
+	now.setChartIndex(doc_.chartIndex());
+	O2ExportDialog d(now, this);
 	if (d.exec() == QDialog::Accepted)
 		say(T("Wyeksportowano %1.", "Exported %1.").arg(d.path()) + (d.note().isEmpty() ? "" : ' ' + d.note()));
+}
+
+// ----------------------------------------------------------------- together
+
+bool
+MainWindow::createRoom(const QString& name)
+{
+	if (!doc_.isOpen())
+		return false;
+	if (doc_.file().o2) {
+		// the sounds of an .ojn are mixed on this computer only
+		QMessageBox box(QMessageBox::Question,
+						kAppName,
+						T("Żeby edytować razem utwór z O2Jam, trzeba go najpierw zapisać jako .sm. Muzyka zapisze się obok.",
+						  "To chart an O2Jam song together, save it as an .sm first. The music is saved next to it."),
+						QMessageBox::NoButton,
+						this);
+		auto* yes = box.addButton(T("Zapisz jako .sm…", "Save as .sm…"), QMessageBox::AcceptRole);
+		box.addButton(T("Anuluj", "Cancel"), QMessageBox::RejectRole);
+		box.exec();
+		if (box.clickedButton() != yes || !saveAs() || doc_.file().o2)
+			return false;
+	}
+	if (doc_.path().isEmpty() && !saveAs())
+		return false;
+	room_->create(name, MusicFile(doc_.file(), doc_.path()));
+	return true;
+}
+
+bool
+MainWindow::joinRoom(const QString& code, const QString& name)
+{
+	if (!maybeSave())
+		return false;
+	askedAt_ = doc_.state();
+	room_->join(code, name);
+	return true;
+}
+
+// The song of the room is here. It gets a folder of its own in the game, or the
+// one it got the last time: that is the one with the same music.
+void
+MainWindow::songArrived()
+{
+	QString songs = FindSongsDir();
+	if (songs.isEmpty())
+		songs = QFileDialog::getExistingDirectory(this, T("Gdzie zapisać utwór z pokoju?", "Where to save the song of the room?"));
+	if (room_->state() != Room::State::Loading)
+		return; // it was over before the answer
+	if (songs.isEmpty()) {
+		room_->leave();
+		return;
+	}
+	const QString music = room_->musicName();
+	if (!music.isEmpty())
+		for (const auto& p : QSettings().value("room/songs").toStringList()) {
+			const QFileInfo had(p);
+			const QString there = had.dir().absoluteFilePath(music);
+			if (had.isFile() && had.suffix() == QFileInfo(room_->songFile()).suffix() && room_->isMusic(there)) {
+				arrivedPath_ = p;
+				arrivedMusic_ = there;
+				openArrived();
+				return;
+			}
+		}
+	if (!FindSongsDir().isEmpty())
+		songs += '/' + SafeName(QSettings().value("pack", T("Moje charty", "My charts")).toString());
+	QString name = SafeName(room_->song().tag("TITLE"));
+	if (name.isEmpty())
+		name = "song";
+	QDir dir(songs + '/' + name);
+	for (int n = 2; dir.exists() && !dir.isEmpty(); n++)
+		dir.setPath(songs + '/' + name + QStringLiteral(" (%1)").arg(n));
+	arrivedPath_ = dir.absoluteFilePath(room_->songFile());
+	arrivedMusic_ = music.isEmpty() ? QString() : dir.absoluteFilePath(music);
+	if (music.isEmpty())
+		openArrived();
+	else
+		room_->fetchMusic(arrivedMusic_);
+}
+
+void
+MainWindow::openArrived()
+{
+	if (doc_.state() != askedAt_ && !maybeSave()) {
+		room_->leave();
+		return;
+	}
+	if (room_->state() != Room::State::Loading)
+		return;
+	QString error;
+	Simfile f = room_->song();
+	if (!arrivedMusic_.isEmpty())
+		f.setTag("MUSIC", QFileInfo(arrivedMusic_).fileName());
+	QDir().mkpath(QFileInfo(arrivedPath_).absolutePath());
+	if (!WriteFile(arrivedPath_, f.toBytes(arrivedPath_.endsWith(".ssc", Qt::CaseInsensitive)), error)) {
+		room_->leave();
+		QMessageBox::warning(this, kAppName, T("Nie udało się zapisać:\n%1", "Saving failed:\n%1").arg(arrivedPath_ + '\n' + error));
+		return;
+	}
+	QSettings s;
+	auto mine = s.value("room/songs").toStringList();
+	mine.removeAll(arrivedPath_);
+	mine.prepend(arrivedPath_);
+	s.setValue("room/songs", mine.mid(0, 300));
+	room_->openSong(arrivedPath_, arrivedMusic_);
+	addRecent(arrivedPath_);
+	loadMusic();
+	say(T("Jesteś w pokoju. Utwór zapisany w %1", "You are in the room. The song is saved in %1")
+		  .arg(QFileInfo(arrivedPath_).absolutePath()));
+}
+
+void
+MainWindow::showPlace()
+{
+	if (room_->state() != Room::State::On || !doc_.hasChart())
+		return;
+	const bool plays = canvas_->isPlaying();
+	double row = 0., lane = 0.;
+	const bool points = canvas_->pointer(row, lane);
+	room_->setPlace(doc_.chart().uid, plays ? canvas_->now() : canvas_->targetTime(), plays ? player_.rate() : 0., points, row, lane);
 }
 
 QString
@@ -1280,11 +1468,20 @@ MainWindow::closeEvent(QCloseEvent* e)
 		e->ignore();
 		return;
 	}
+	room_->leave();
 	QSettings s;
 	if (!isMaximized())
 		s.setValue("size", size());
 	s.setValue("maximized", isMaximized());
 	s.setValue("view/zoom", canvas_->zoom());
+	for (int i = 0; i < Canvas::kStrips; i++) {
+		const auto& strip = canvas_->view().strips[i];
+		const QString key = kStripKeys[i];
+		s.setValue(key + "Left", strip.left);
+		s.setValue(key + "Gap", strip.gap);
+		s.setValue(key + "Width", strip.width);
+	}
+	s.setValue("view/innerStrip", canvas_->view().inner);
 	s.setValue("snap", canvas_->snap());
 	s.setValue("volume", volume_->value());
 	s.setValue("tickVolume", tickVolume_->value());
@@ -1420,6 +1617,7 @@ MainWindow::showHelp()
 	  "<tr><td><b>Shift albo Ctrl + ramka</b></td><td>zaznacza nuty</td></tr>"
 	  "<tr><td><b>Kółko</b></td><td>przewija; z Ctrl: przybliżenie; z Shift: snap</td></tr>"
 	  "<tr><td><b>Środkowy przycisk</b></td><td>przeciąga widok</td></tr>"
+	  "<tr><td><b>Paski obok torów</b></td><td>przeciągnięcie przesuwa pasek, brzeg zmienia szerokość</td></tr>"
 	  "<tr><td><b>Numery taktów</b></td><td>klik przechodzi, przeciągnięcie zaznacza fragment</td></tr>"
 	  "<tr><td><b>Alt podczas ciągnięcia</b></td><td>bez snapu (1/192)</td></tr>"
 	  "</table>"
@@ -1442,7 +1640,9 @@ MainWindow::showHelp()
 	  "<tr><td><b>F3, F4</b></td><td>tik na beatach, tik na nutach</td></tr>"
 	  "<tr><td><b>Ctrl + B</b></td><td>szuka BPM</td></tr>"
 	  "<tr><td><b>F7</b></td><td>spektrogram zamiast waveformu</td></tr>"
+	  "<tr><td><b>Shift + F7, F8</b></td><td>spektrogram i drugi waveform obok torów</td></tr>"
 	  "<tr><td><b>Ctrl + E</b></td><td>eksport do O2Jam (.ojn i .ojm)</td></tr>"
+	  "<tr><td><b>Shift + M</b></td><td>edytowanie razem z innymi przez internet</td></tr>"
 	  "</table></td></tr></table>",
 	  "<table><tr><td><h3>Mouse</h3>"
 	  "<table cellpadding=3>"
@@ -1453,6 +1653,7 @@ MainWindow::showHelp()
 	  "<tr><td><b>Shift or Ctrl + box</b></td><td>selects notes</td></tr>"
 	  "<tr><td><b>Wheel</b></td><td>scrolls; with Ctrl: zoom; with Shift: snap</td></tr>"
 	  "<tr><td><b>Middle button</b></td><td>drags the view</td></tr>"
+	  "<tr><td><b>Strips beside</b></td><td>a drag moves one, its edge changes the width</td></tr>"
 	  "<tr><td><b>Measure numbers</b></td><td>a click goes there, a drag marks a part</td></tr>"
 	  "<tr><td><b>Alt while dragging</b></td><td>no snap (1/192)</td></tr>"
 	  "</table>"
@@ -1475,7 +1676,9 @@ MainWindow::showHelp()
 	  "<tr><td><b>F3, F4</b></td><td>tick on beats, tick on notes</td></tr>"
 	  "<tr><td><b>Ctrl + B</b></td><td>finds the BPM</td></tr>"
 	  "<tr><td><b>F7</b></td><td>spectrogram in place of the waveform</td></tr>"
+	  "<tr><td><b>Shift + F7, F8</b></td><td>spectrogram and second waveform beside the lanes</td></tr>"
 	  "<tr><td><b>Ctrl + E</b></td><td>export to O2Jam (.ojn and .ojm)</td></tr>"
+	  "<tr><td><b>Shift + M</b></td><td>charting with others over the internet</td></tr>"
 	  "</table></td></tr></table>");
 	QDialog box(this);
 	box.setWindowTitle(T("Skróty i myszka", "Keys and mouse"));

@@ -11,6 +11,8 @@
 #include <QWidget>
 #include <memory>
 
+class Room;
+
 class Canvas : public QWidget
 {
 	Q_OBJECT
@@ -59,6 +61,20 @@ class Canvas : public QWidget
 	double zoom() const { return pps_; }
 	void setZoom(double pps);
 
+	// strips beside the lanes: they can be dragged to any side and resized
+	enum
+	{
+		WaveStrip,
+		SpectrumStrip,
+		kStrips,
+	};
+	struct Strip
+	{
+		bool on = false;
+		bool left = false;
+		int gap = 0; // from the lanes, or from the measure numbers
+		int width = 150;
+	};
 	struct View
 	{
 		bool downscroll = true;
@@ -69,6 +85,9 @@ class Canvas : public QWidget
 		bool colorByRhythm = false;
 		bool minimap = true;
 		int laneWidth = 54;
+		Strip strips[kStrips] = { { true, false }, { false, true } };
+		int inner = WaveStrip; // nearer to the lanes when both are on one side
+		bool wantsSpectrogram() const { return spectrogram || strips[SpectrumStrip].on; }
 		bool loop = false;
 	};
 	const View& view() const { return view_; }
@@ -80,9 +99,16 @@ class Canvas : public QWidget
 	void selectRegionNotes();
 	// where a row and column are on the screen; for the tests
 	QPointF pointAt(double row, int col) const;
+	QRectF stripRect(int strip) const; // empty when it is off
 	int snapRow(double row, bool fine = false) const;
 
+	// the people of a room: their cursors, playheads and what they change
+	void setRoom(const Room* room);
+	// row and lane under the mouse; false when it isn't over the lanes
+	bool pointer(double& row, double& lane) const;
+
   signals:
+	void pointed(); // the mouse moved
 	void toolChanged();
 	void snapChanged();
 	void zoomChanged();
@@ -116,6 +142,8 @@ class Canvas : public QWidget
 		Minimap,
 		Region,
 		TempoLine,
+		StripMove,
+		StripResize,
 	};
 	struct Hit
 	{
@@ -136,6 +164,10 @@ class Canvas : public QWidget
 
 	// geometry
 	void layoutLanes();
+	void layoutStrips(); // after the lanes have their place
+	int stripAt(QPointF p) const; // or -1
+	bool onStripEdge(int strip, QPointF p) const; // the edge away from the lanes
+	double stripsEnd(bool left) const; // where the last one on that side ends
 	double yOfTime(double t) const;
 	double timeOfY(double y) const;
 	double yOfRow(double row) const;
@@ -156,15 +188,19 @@ class Canvas : public QWidget
 	std::vector<Chip> visibleChips() const;
 
 	// painting
-	QImage& backImage(); // of the size of the field, filled with its colour
-	void paintWave(QPainter& p);
-	void paintSpectrogram(QPainter& p);
+	// as high as the window, filled with the colour of the field
+	QImage& backImage(QImage& img, double w);
+	void paintWave(QPainter& p, QImage& img, double x, const QRgb (&colours)[3]);
+	void paintStrip(QPainter& p, int strip);
+	void paintSpectrogram(QPainter& p, QImage& img, double x, bool bright);
 	void paintGrid(QPainter& p);
 	void paintNotes(QPainter& p);
 	void paintNote(QPainter& p, const Note& n, bool selected, double alpha);
 	void paintGhost(QPainter& p);
 	void paintMinimap(QPainter& p);
 	void paintChips(QPainter& p);
+	void paintFlashes(QPainter& p);
+	void paintPeople(QPainter& p);
 	QColor laneColor(int col) const;
 
 	// dragging
@@ -197,6 +233,9 @@ class Canvas : public QWidget
 	std::vector<double> laneX_, laneW_;
 	std::vector<int> laneCol_, colLane_;
 	double fieldX_ = 0., fieldW_ = 0., recY_ = 0.;
+	double stripX_[kStrips] = {}, stripW_[kStrips] = {}; // no width: it is off
+	int strip_ = 0; // the one the mouse holds, and where
+	double stripGrab_ = 0.;
 
 	QPointF mouse_{ -1, -1 };
 	bool hover_ = false;
@@ -215,7 +254,26 @@ class Canvas : public QWidget
 	std::vector<Held> held_;
 	bool heldEditing_ = false;
 
-	QImage backImg_;
+	const Room* room_ = nullptr;
+	// where people are drawn: they glide to where they are
+	struct Seen
+	{
+		int id;
+		double time, row, lane;
+	};
+	std::vector<Seen> seen_;
+	bool followPeople(double dt); // true while somebody moves
+	// notes somebody else has just put down
+	struct Flash
+	{
+		int row, end, col;
+		QColor color;
+		qint64 until;
+	};
+	std::vector<Flash> flashes_;
+	QElapsedTimer flashClock_;
+
+	QImage backImg_, stripImg_[kStrips];
 	QPixmap map_;
 	bool mapDirty_ = true;
 };

@@ -14,16 +14,16 @@ const std::vector<ChartStyle>&
 ChartStyles()
 {
 	static const std::vector<ChartStyle> v{
-		{ "kb7-single", "7K", 7, "wbwbwbw", nullptr },
-		{ "kb7-nine", "9K", 9, "wbwbwbwbw", nullptr },
-		{ "kb7-double10", "10K (5+5)", 10, "wbwbwwbwbw", nullptr },
-		{ "kb7-double14", "14K DP", 16, "swbwbwbwwbwbwbws", nullptr },
+		{ "kb7-single", "7K", 7, "wbwywbw", nullptr },
+		{ "kb7-nine", "9K", 9, "wbwbybwbw", nullptr },
+		{ "kb7-double10", "10K (5+5)", 10, "wbybwwbybw", nullptr },
+		{ "kb7-double14", "14K DP", 16, "swbwywbwwbwywbws", nullptr },
 		{ "dance-single", "4K", 4, "wbbw", nullptr },
 		{ "dance-solo", "6K", 6, "wbwwbw", nullptr },
 		{ "dance-double", "8K", 8, "wbbwwbbw", nullptr },
-		{ "pump-single", "5K", 5, "wbwbw", nullptr },
-		{ "bm-double7", "14K DP (bm-double7)", 16, "swbwbwbwwbwbwbws", kBeat14Order },
-		{ "pnm-nine", "9K (pnm-nine)", 9, "wbwbwbwbw", nullptr },
+		{ "pump-single", "5K", 5, "wbybw", nullptr },
+		{ "bm-double7", "14K DP (bm-double7)", 16, "swbwywbwwbwywbws", kBeat14Order },
+		{ "pnm-nine", "9K (pnm-nine)", 9, "wbwbybwbw", nullptr },
 	};
 	return v;
 }

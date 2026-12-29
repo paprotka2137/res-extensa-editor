@@ -127,6 +127,17 @@ Style::icon(const char* name, const QColor& color)
 		p.setPen(pen);
 		p.drawArc(QRectF(8, 5, 9, 13), -55 * 16, 110 * 16);
 		p.drawArc(QRectF(10, 2, 11, 19), -55 * 16, 110 * 16);
+	} else if (n == "spectrum") {
+		// sounds over time: louder squares are brighter
+		p.setPen(Qt::NoPen);
+		const int loud[4][4] = { { 1, 0, 2, 0 }, { 2, 1, 4, 1 }, { 4, 2, 3, 2 }, { 4, 4, 4, 3 } };
+		for (int y = 0; y < 4; y++)
+			for (int x = 0; x < 4; x++) {
+				QColor c = color;
+				c.setAlphaF(float(0.12 + 0.22 * loud[y][x]));
+				p.setBrush(c);
+				p.drawRect(QRectF(3.5 + x * 4.4, 3.5 + y * 4.4, 3.6, 3.6));
+			}
 	} else if (n == "beat") {
 		p.drawLine(QPointF(4, 19), QPointF(4, 5));
 		p.drawLine(QPointF(9.3, 19), QPointF(9.3, 12));
@@ -202,7 +213,7 @@ QListWidget::item { padding: 6px 8px; border-bottom: 1px solid #181818; }
 QListWidget::item:selected { background: #2b3208; color: #ededed; }
 QListWidget::item:hover:!selected { background: #1b1b1b; }
 QTabBar { background: #0c0c0c; }
-QTabBar::tab { background: #0c0c0c; color: #828282; padding: 9px 13px; border: 0;
+QTabBar::tab { background: #0c0c0c; color: #828282; padding: 9px 9px; border: 0;
   border-bottom: 2px solid transparent; }
 QTabBar::tab:selected { color: #ededed; border-bottom: 2px solid #d4ff3a; }
 QTabBar::tab:hover:!selected { color: #cfcfcf; }

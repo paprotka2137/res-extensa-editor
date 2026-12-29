@@ -48,7 +48,7 @@ struct ChartStyle
 	const char* id;	  // steps type in the file
 	const char* name; // what the user sees
 	int cols;
-	// lane kinds from left to right: w white, b coloured, s scratch, a..d arrows
+	// lane kinds from left to right: w white, b blue, y yellow, s scratch
 	const char* lanes;
 	// file column shown at each place, or null when they are in order
 	const signed char* order;
@@ -71,6 +71,7 @@ struct Chart
 	Tags tags; // the other tags of an .ssc chart, values as in the file
 	bool keysounds = false;
 	int slotBits = 0; // in an .ojn: a bit for each difficulty it is stored as
+	quint32 uid = 0; // names it while the song is open, see patch.h
 
 	int noteCount() const; // what the player has to hit
 	int holdCount() const;

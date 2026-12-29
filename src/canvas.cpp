@@ -1,5 +1,6 @@
 #include "canvas.h"
 #include "i18n.h"
+#include "room.h"
 #include "style.h"
 
 #include <QGuiApplication>
@@ -15,6 +16,9 @@
 namespace {
 constexpr double kMapWidth = 86.;
 constexpr double kGutter = 74.;
+constexpr double kStripGap = 10.;
+constexpr double kStripMin = 60., kStripMax = 500.;
+constexpr int kFlashMs = 1600; // how long a new note of somebody else stands out
 const std::vector<int> kSnaps{ 4, 8, 12, 16, 24, 32, 48, 64, 96, 192 };
 
 QString
@@ -176,6 +180,10 @@ Canvas::setView(const View& v)
 {
 	view_ = v;
 	view_.laneWidth = std::clamp(view_.laneWidth, 24, 120);
+	for (auto& strip : view_.strips) {
+		strip.width = std::clamp(strip.width, int(kStripMin), int(kStripMax));
+		strip.gap = std::max(0, strip.gap);
+	}
 	mapDirty_ = true;
 	layoutLanes();
 	update();
@@ -350,6 +358,7 @@ Canvas::tick()
 	}
 	if (drag_ != Drag::None)
 		updateDrag(false);
+	busy = followPeople(dt) || busy;
 	update();
 	if (!busy)
 		timer_.stop();
@@ -374,9 +383,25 @@ Canvas::layoutLanes()
 	double units = gap ? 0.35 : 0.;
 	for (int l = 0; l < cols; l++)
 		units += isScratch(l) ? 1.5 : 1.;
+	// room for the strips beside the lanes; in a small window they give way first
+	const double room = width() - map - kGutter - 6.;
+	double wanted = 0., gaps = 0.;
+	for (const auto& strip : view_.strips)
+		if (strip.on) {
+			wanted += strip.width;
+			gaps += kStripGap;
+		}
+	const double shrink =
+	  wanted > 0. ? std::clamp((room - gaps - units * std::min(30., double(view_.laneWidth))) / wanted, 0., 1.) : 1.;
+	double left = 0., right = 0.;
+	for (int i = 0; i < kStrips; i++) {
+		const auto& strip = view_.strips[i];
+		stripW_[i] = strip.on ? std::max(kStripMin, std::floor(strip.width * shrink)) : 0.;
+		if (strip.on)
+			(strip.left ? left : right) += stripW_[i] + kStripGap;
+	}
 	// many lanes in a small window: narrower ones, so that all of them show
-	lane_ = std::max(12., std::min(double(view_.laneWidth),
-								   std::floor((width() - map - kGutter - 6.) / units)));
+	lane_ = std::max(12., std::min(double(view_.laneWidth), std::floor((room - left - right) / units)));
 	double x = 0.;
 	for (int l = 0; l < cols; l++) {
 		const double w = lane_ * (isScratch(l) ? 1.5 : 1.);
@@ -390,8 +415,66 @@ Canvas::layoutLanes()
 		x += w;
 	}
 	fieldW_ = x;
-	fieldX_ = std::round(std::max(kGutter, (width() - map - fieldW_) / 2.));
+	fieldX_ = std::min((width() - map - fieldW_) / 2., width() - map - 6. - right - fieldW_);
+	fieldX_ = std::round(std::max(kGutter + left, fieldX_));
+	layoutStrips();
 	recY_ = view_.downscroll ? std::round(height() * 0.8) : std::round(height() * 0.2);
+}
+
+void
+Canvas::layoutStrips()
+{
+	const int order[kStrips] = { view_.inner, kStrips - 1 - view_.inner };
+	for (const bool left : { false, true }) {
+		// distances from the lanes outwards
+		const double from = left ? fieldX_ - kGutter : fieldX_ + fieldW_;
+		const double space = left ? from : width() - (view_.minimap ? kMapWidth : 0.) - 6. - from;
+		double taken = 0., later = 0.;
+		for (const int i : order)
+			if (view_.strips[i].on && view_.strips[i].left == left)
+				later += kStripGap + stripW_[i];
+		for (const int i : order) {
+			if (!view_.strips[i].on || view_.strips[i].left != left)
+				continue;
+			// not over the one before it, and with room for the one after it
+			later -= kStripGap + stripW_[i];
+			const double at = std::max(taken + kStripGap, std::min(kStripGap + view_.strips[i].gap,
+																   space - later - stripW_[i]));
+			taken = at + stripW_[i];
+			stripX_[i] = std::round(left ? from - taken : from + at);
+		}
+	}
+}
+
+QRectF
+Canvas::stripRect(int i) const
+{
+	return stripW_[i] > 0. ? QRectF(stripX_[i], 0., stripW_[i], height()) : QRectF();
+}
+
+int
+Canvas::stripAt(QPointF p) const
+{
+	for (int i = 0; i < kStrips; i++)
+		if (stripW_[i] > 0. && p.x() >= stripX_[i] - 3. && p.x() <= stripX_[i] + stripW_[i] + 3.)
+			return i;
+	return -1;
+}
+
+bool
+Canvas::onStripEdge(int i, QPointF p) const
+{
+	return std::abs(p.x() - stripX_[i] - (view_.strips[i].left ? 0. : stripW_[i])) <= 6.;
+}
+
+double
+Canvas::stripsEnd(bool left) const
+{
+	double end = left ? fieldX_ - kGutter : fieldX_ + fieldW_;
+	for (int i = 0; i < kStrips; i++)
+		if (stripW_[i] > 0. && view_.strips[i].left == left)
+			end = left ? std::min(end, stripX_[i]) : std::max(end, stripX_[i] + stripW_[i]);
+	return end;
 }
 
 void
@@ -537,8 +620,13 @@ std::vector<Canvas::Chip>
 Canvas::visibleChips() const
 {
 	std::vector<Chip> out;
-	const double x = fieldX_ + fieldW_ + 10.;
 	const QFontMetricsF fm(font());
+	// beside the lanes, or behind the strips when they stand there
+	double x = fieldX_ + fieldW_ + 10.;
+	for (int i = 0; i < kStrips; i++)
+		if (stripW_[i] > 0. && !view_.strips[i].left && stripX_[i] < x + 90.)
+			x = stripsEnd(false) + 10.;
+	const double end = width() - (view_.minimap ? kMapWidth : 0.) - 4.;
 	const auto& f = doc_->file();
 	double last = -1e9;
 	// crowded tempo changes: only as many as fit are shown
@@ -548,7 +636,10 @@ Canvas::visibleChips() const
 			return;
 		last = y;
 		const QString t = text();
-		out.push_back({ row, QRectF(x, y, fm.horizontalAdvance(t) + 14., 20.), t, stop });
+		const double w = fm.horizontalAdvance(t) + 14.;
+		// no room behind the strips: over their edge, never under the overview
+		const double at = std::max(fieldX_ + fieldW_ + 10., std::min(x, end - w));
+		out.push_back({ row, QRectF(at, y, w, 20.), t, stop });
 	};
 	for (const auto& b : f.bpms)
 		add(b.row, false, 0, [&] { return Style::number(b.bpm, 3) + " BPM"; });
@@ -585,10 +676,7 @@ Canvas::laneColor(int col) const
 		k = s->lanes[l];
 	if (k == 's')
 		return Style::kScratch;
-	// the game draws the coloured keys of 14K in blue
-	if (k == 'b')
-		return s && s->cols == 16 ? Style::kDpBlue : Style::kLime;
-	return Style::kWhite;
+	return k == 'b' ? Style::kBlue : k == 'y' ? Style::kYellow : Style::kWhite;
 }
 
 void
@@ -611,15 +699,22 @@ Canvas::paintEvent(QPaintEvent*)
 	}
 	p.fillRect(QRectF(fieldX_, 0, fieldW_, height()), Style::kField);
 	if (view_.spectrogram && spectrogram_)
-		paintSpectrogram(p);
+		paintSpectrogram(p, backImage(backImg_, fieldW_), fieldX_, false);
 	else if (view_.waveform && analysis_)
-		paintWave(p);
+		// dark, because the notes go on top
+		paintWave(p, backImage(backImg_, fieldW_), fieldX_,
+				  { qRgb(74, 28, 34), qRgb(52, 56, 64), qRgb(92, 104, 52) });
+	for (int i = 0; i < kStrips; i++)
+		if (stripW_[i] > 0.)
+			paintStrip(p, i);
 	paintGrid(p);
 	if (doc_->hasChart()) {
 		paintNotes(p);
+		paintFlashes(p);
 		paintGhost(p);
 	}
 	paintChips(p);
+	paintPeople(p);
 	if (drag_ == Drag::BoxSelect && dragMoved_) {
 		const QRectF r = QRectF(QPointF(press_.x(), yOfRow(pressRow_)), mouse_).normalized();
 		p.setPen(QPen(Style::kSelect, 1.));
@@ -631,24 +726,23 @@ Canvas::paintEvent(QPaintEvent*)
 }
 
 QImage&
-Canvas::backImage()
+Canvas::backImage(QImage& img, double w)
 {
 	const double dpr = devicePixelRatioF();
-	const QSize size(std::max(1, int(fieldW_ * dpr)), std::max(1, int(height() * dpr)));
-	if (backImg_.size() != size)
-		backImg_ = QImage(size, QImage::Format_RGB32);
-	backImg_.setDevicePixelRatio(dpr);
-	backImg_.fill(Style::kField.rgb());
-	return backImg_;
+	const QSize size(std::max(1, int(w * dpr)), std::max(1, int(height() * dpr)));
+	if (img.size() != size)
+		img = QImage(size, QImage::Format_RGB32);
+	img.setDevicePixelRatio(dpr);
+	img.fill(Style::kField.rgb());
+	return img;
 }
 
 void
-Canvas::paintWave(QPainter& p)
+Canvas::paintWave(QPainter& p, QImage& img, double x, const QRgb (&colours)[3])
 {
-	QImage& img = backImage();
 	const double dpr = img.devicePixelRatio();
 	const int w = img.width(), h = img.height();
-	const QRgb low = qRgb(74, 28, 34), mid = qRgb(52, 56, 64), high = qRgb(92, 104, 52);
+	const auto [low, mid, high] = colours;
 	const auto& wave = analysis_->wave;
 	const double cx = w / 2.;
 	double prev = timeOfY(0.);
@@ -678,22 +772,38 @@ Canvas::paintWave(QPainter& p)
 		for (const auto& band : bands)
 			bar(band.v, band.s, band.c);
 	}
-	p.drawImage(QPointF(fieldX_, 0.), img);
+	p.drawImage(QPointF(x, 0.), img);
+}
+
+// Beside the lanes: no notes cover these, so they can be brighter
+void
+Canvas::paintStrip(QPainter& p, int i)
+{
+	const double x = stripX_[i], w = stripW_[i];
+	if (i == WaveStrip && analysis_)
+		paintWave(p, backImage(stripImg_[i], w), x,
+				  { qRgb(150, 48, 58), qRgb(98, 106, 122), qRgb(168, 192, 84) });
+	else if (i == SpectrumStrip && spectrogram_)
+		paintSpectrogram(p, backImage(stripImg_[i], w), x, true);
+	else
+		p.fillRect(QRectF(x, 0, w, height()), Style::kField);
+	const bool held = drag_ == Drag::StripMove || drag_ == Drag::StripResize;
+	const bool lit = held ? strip_ == i : hover_ && drag_ == Drag::None && stripAt(mouse_) == i;
+	p.setPen(QPen(lit ? Style::kDim : Style::kLaneLine, 1.));
+	p.drawLine(QPointF(x, 0), QPointF(x, height()));
+	p.drawLine(QPointF(x + w, 0), QPointF(x + w, height()));
 }
 
 // Time runs along the lanes, so a sound starts on the line it belongs to;
 // across the lanes it goes from the bass on the left to the highs on the right.
 void
-Canvas::paintSpectrogram(QPainter& p)
+Canvas::paintSpectrogram(QPainter& p, QImage& img, double x0, bool bright)
 {
-	QImage& img = backImage();
 	const double dpr = img.devicePixelRatio();
 	const int w = img.width(), h = img.height();
 	const auto& spec = *spectrogram_;
 	constexpr int kBins = Spectrogram::kBins;
-	static const auto colours = [] {
-		// one hue, always darker than the notes and lines on top of it
-		const QColor stops[] = { Style::kField, QColor(25, 26, 42), QColor(35, 39, 76), QColor(54, 61, 122), QColor(88, 99, 182) };
+	auto ramp = [](const QColor(&stops)[5]) {
 		std::array<QRgb, 256> c;
 		for (int i = 0; i < 256; i++) {
 			const double at = i / 255. * (std::size(stops) - 1);
@@ -705,7 +815,11 @@ Canvas::paintSpectrogram(QPainter& p)
 								mix(stops[k].blue(), stops[k + 1].blue()));
 		}
 		return c;
-	}();
+	};
+	// one hue; behind the lanes always darker than the notes and lines on top
+	static const auto dark = ramp({ Style::kField, QColor(25, 26, 42), QColor(35, 39, 76), QColor(54, 61, 122), QColor(88, 99, 182) });
+	static const auto light = ramp({ Style::kField, QColor(32, 34, 66), QColor(56, 64, 138), QColor(98, 112, 214), QColor(196, 206, 255) });
+	const auto& colours = bright ? light : dark;
 	// what every column shows, in 1/256 of a bin
 	std::vector<int> bin(static_cast<size_t>(w));
 	for (int x = 0; x < w; x++)
@@ -729,7 +843,7 @@ Canvas::paintSpectrogram(QPainter& p)
 			line[x] = colours[size_t((row[i] * (256 - g) + row[i + 1] * g) >> 16)];
 		}
 	}
-	p.drawImage(QPointF(fieldX_, 0.), img);
+	p.drawImage(QPointF(x0, 0.), img);
 }
 
 void
@@ -771,9 +885,13 @@ Canvas::paintGrid(QPainter& p)
 	if (lines) {
 		auto drawLine = [&](int row, int kind) {
 			const double y = std::round(yOfRow(row)) + 0.5;
+			// through the strips beside the lanes too, thinner
+			for (int i = 0; i < kStrips && kind < 2; i++)
+				if (stripW_[i] > 0.)
+					p.fillRect(QRectF(stripX_[i], y - 0.5 - (kind == 0), stripW_[i], kind == 0 ? 2. : 1.),
+							   kind == 0 ? Style::kMeasure : Style::kBeat);
 			if (kind == 0) {
-				p.setPen(QPen(Style::kMeasure, 1.));
-				p.drawLine(QPointF(x0 - 14, y), QPointF(x1, y));
+				p.fillRect(QRectF(x0 - 14, y - 1.5, x1 - x0 + 14, 3.), Style::kMeasure);
 				if (std::abs(y - lastLabel) > 15.) {
 					lastLabel = y;
 					p.setPen(Style::kText);
@@ -782,8 +900,7 @@ Canvas::paintGrid(QPainter& p)
 							   QString::number(row / kRowsPerMeasure));
 				}
 			} else if (kind == 1) {
-				p.setPen(QPen(Style::kBeat, 1.));
-				p.drawLine(QPointF(x0 - 7, y), QPointF(x1, y));
+				p.fillRect(QRectF(x0 - 7, y - 1.5, x1 - x0 + 7, 2.), Style::kBeat);
 			} else {
 				QColor c = Style::quant(RowQuant(row));
 				c.setAlpha(70);
@@ -861,6 +978,9 @@ Canvas::paintGrid(QPainter& p)
 	p.setPen(QPen(Style::kLime, 1.));
 	p.drawLine(QPointF(x0 - 20, recY_ + .5), QPointF(x0, recY_ + .5));
 	p.drawLine(QPointF(x1, recY_ + .5), QPointF(x1 + 8, recY_ + .5));
+	for (int i = 0; i < kStrips; i++)
+		if (stripW_[i] > 0.)
+			p.drawLine(QPointF(stripX_[i], recY_ + .5), QPointF(stripX_[i] + stripW_[i], recY_ + .5));
 }
 
 void
@@ -876,7 +996,10 @@ Canvas::paintNote(QPainter& p, const Note& n, bool selected, double alpha)
 	if (n.isLong()) {
 		const double e = yOfRow(n.end);
 		const QRectF body(QPointF(x + 3, std::min(y, e)), QPointF(x + w - 3, std::max(y, e)));
-		p.fillRect(body, scratch ? QColor(140, 26, 26) : QColor(96, 96, 96));
+		// a darker shade of the note's own colour
+		p.fillRect(body, scratch				? QColor(140, 26, 26)
+						 : view_.colorByRhythm ? QColor(96, 96, 96)
+											   : laneColor(n.col).darker(240));
 		if (n.type == NoteType::Roll)
 			p.fillRect(body, QBrush(QColor(255, 170, 60, 150), Qt::BDiagPattern));
 		// grip for changing the length
@@ -913,8 +1036,9 @@ Canvas::paintNote(QPainter& p, const Note& n, bool selected, double alpha)
 			p.fillRect(head, c);
 	}
 	if (selected) {
-		p.setPen(QPen(Style::kSelect, 2.));
-		p.setBrush(QColor(77, 195, 255, 90));
+		// a white frame, because blue notes are close to the colour of the selection
+		p.setPen(QPen(Qt::white, 2.));
+		p.setBrush(QColor(77, 195, 255, 150));
 		p.drawRect(head.adjusted(-0.5, -0.5, 0.5, 0.5));
 	}
 	p.setOpacity(1.);
@@ -982,8 +1106,11 @@ Canvas::paintGhost(QPainter& p)
 		.arg(ClockText(doc_->timing().timeAt(row)));
 	const QFontMetricsF fm(font());
 	const double w = fm.horizontalAdvance(text) + 14.;
-	const double left = fieldX_ - kGutter - w - 4.;
-	if (left > 0.) {
+	// left of everything, or right of it when there is no room
+	double left = stripsEnd(true) - w - 4.;
+	if (left <= 0.)
+		left = stripsEnd(false) + 14.;
+	if (left + w < width() - (view_.minimap ? kMapWidth : 0.)) {
 		const QRectF r(left, y - 10, w, 20);
 		p.setPen(Qt::NoPen);
 		p.setBrush(QColor(24, 24, 24, 235));
@@ -1072,8 +1199,138 @@ Canvas::paintMinimap(QPainter& p)
 	p.setPen(QPen(QColor(237, 237, 237, 120), 1.));
 	p.setBrush(QColor(255, 255, 255, 22));
 	p.drawRect(QRectF(QPointF(x0 + .5, std::min(a, b)), QPointF(width() - 1.5, std::max(a, b))));
+	if (room_ && doc_->hasChart())
+		for (const auto& s : seen_)
+			if (const Peer* who = room_->peer(s.id); who && who->chart == doc_->chart().uid)
+				p.fillRect(QRectF(x0, yMap(s.time) - 1.5, kMapWidth, 3), who->color);
 	p.fillRect(QRectF(x0, yMap(now_) - 1, kMapWidth, 2), Style::kLime);
 	p.fillRect(QRectF(x0 - 1, 0, 1, height()), Style::kLine);
+}
+
+// ------------------------------------------------------------------- people
+
+void
+Canvas::setRoom(const Room* room)
+{
+	room_ = room;
+	flashClock_.start();
+	connect(room, &Room::moved, this, &Canvas::wake);
+	connect(room, &Room::changed, this, &Canvas::wake);
+	connect(room, &Room::patched, this, [this](int id, const Patch& patch) {
+		const Peer* who = room_->peer(id);
+		if (!who || !doc_->hasChart())
+			return;
+		for (const auto& c : patch.charts)
+			if (c.uid == doc_->chart().uid)
+				for (const auto& n : c.put)
+					if (flashes_.size() < 500)
+						flashes_.push_back({ n.row, n.end, n.col, who->color, flashClock_.elapsed() + kFlashMs });
+		wake();
+	});
+}
+
+bool
+Canvas::pointer(double& row, double& lane) const
+{
+	const int col = hover_ && doc_->hasChart() ? colOfX(mouse_.x()) : -1;
+	if (col < 0)
+		return false;
+	const size_t l = size_t(laneOf(col));
+	row = rowOfY(mouse_.y());
+	lane = col + std::clamp((mouse_.x() - fieldX_ - laneX_[l]) / laneW_[l], 0., 0.99);
+	return true;
+}
+
+bool
+Canvas::followPeople(double dt)
+{
+	const qint64 now = flashClock_.isValid() ? flashClock_.elapsed() : 0;
+	std::erase_if(flashes_, [now](const Flash& f) { return f.until <= now; });
+	bool busy = !flashes_.empty();
+	if (!room_)
+		return busy;
+	std::erase_if(seen_, [this](const Seen& s) { return !room_->peer(s.id); });
+	const double k = 1. - std::exp(-dt * 14.);
+	for (const auto& p : room_->peers()) {
+		if (!p.here)
+			continue;
+		auto it = std::find_if(seen_.begin(), seen_.end(), [&](const Seen& s) { return s.id == p.id; });
+		if (it == seen_.end()) {
+			seen_.push_back({ p.id, p.now(), p.row, p.lane });
+			busy = true;
+			continue;
+		}
+		const double dTime = p.now() - it->time, dRow = p.row - it->row, dLane = p.lane - it->lane;
+		// far away: there at once
+		it->time += std::abs(dTime) > 8. ? dTime : dTime * k;
+		it->row += std::abs(dRow) > 8 * kRowsPerMeasure ? dRow : dRow * k;
+		it->lane += dLane * k;
+		if (p.rate > 0. || std::abs(dTime) > 0.001 || std::abs(dRow) > 0.3 || std::abs(dLane) > 0.01)
+			busy = true;
+	}
+	return busy;
+}
+
+void
+Canvas::paintFlashes(QPainter& p)
+{
+	const qint64 now = flashClock_.isValid() ? flashClock_.elapsed() : 0;
+	for (const auto& f : flashes_) {
+		if (f.col >= doc_->cols() || f.until <= now)
+			continue;
+		const size_t l = size_t(laneOf(f.col));
+		const double h = noteHeight(), a = yOfRow(f.row), b = yOfRow(f.end);
+		QColor c = f.color;
+		c.setAlphaF(float(std::min(1., double(f.until - now) / (kFlashMs * 0.7))));
+		p.setPen(QPen(c, 3.));
+		p.setBrush(Qt::NoBrush);
+		p.drawRect(QRectF(QPointF(fieldX_ + laneX_[l] + 1., std::min(a, b) - h / 2. - 2.),
+						  QPointF(fieldX_ + laneX_[l] + laneW_[l] - 1., std::max(a, b) + h / 2. + 2.)));
+	}
+}
+
+void
+Canvas::paintPeople(QPainter& p)
+{
+	if (!room_ || !doc_->hasChart())
+		return;
+	p.setRenderHint(QPainter::Antialiasing, true);
+	const QFontMetricsF fm(font());
+	auto tag = [&](const QString& name, const QColor& color, QPointF at) {
+		const QRectF r(at.x(), at.y(), fm.horizontalAdvance(name) + 12., fm.height() + 3.);
+		p.setPen(Qt::NoPen);
+		p.setBrush(color);
+		p.drawRoundedRect(r, 4, 4);
+		p.setPen(QColor(12, 12, 12));
+		p.drawText(r, Qt::AlignCenter, name);
+	};
+	for (const auto& s : seen_) {
+		const Peer* who = room_->peer(s.id);
+		if (!who || who->chart != doc_->chart().uid)
+			continue;
+		const QString name = fm.elidedText(who->name, Qt::ElideRight, 130.);
+		const double y = yOfTime(s.time);
+		if (y > -20. && y < height() + 20.) {
+			QColor c = who->color;
+			if (std::abs(y - recY_) > 2.) // or it would hide my own
+				p.fillRect(QRectF(fieldX_, y - 1., fieldW_, 2.), c);
+			// in the first lane, away from the notes when it stands on a line
+			tag(name, c, { fieldX_ + 3., y + (view_.downscroll ? 4. : -fm.height() - 7.) });
+		}
+		const int col = int(s.lane);
+		if (!who->pointing || col < 0 || col >= doc_->cols())
+			continue;
+		const size_t l = size_t(laneOf(col));
+		const QPointF at(fieldX_ + laneX_[l] + (s.lane - col) * laneW_[l], yOfRow(s.row));
+		if (at.y() < -30. || at.y() > height() + 30.)
+			continue;
+		const QPolygonF arrow({ at, at + QPointF(0., 17.), at + QPointF(4.6, 13.2), at + QPointF(12.2, 12.6) });
+		p.setPen(QPen(QColor(12, 12, 12), 1.5));
+		p.setBrush(who->color);
+		p.drawPolygon(arrow);
+		tag(name, who->color, at + QPointF(11., 15.));
+	}
+	p.setRenderHint(QPainter::Antialiasing, false);
 }
 
 // -------------------------------------------------------------------- mouse
@@ -1083,8 +1340,10 @@ Canvas::updateCursor()
 {
 	Qt::CursorShape s = Qt::ArrowCursor;
 	const int col = colOfX(mouse_.x());
-	if (drag_ == Drag::Pan)
+	if (drag_ == Drag::Pan || drag_ == Drag::StripMove)
 		s = Qt::ClosedHandCursor;
+	else if (drag_ == Drag::StripResize)
+		s = Qt::SizeHorCursor;
 	else if (drag_ == Drag::ResizeTail || drag_ == Drag::TempoLine)
 		s = Qt::SizeVerCursor;
 	else if (drag_ == Drag::MoveNotes && dragMoved_)
@@ -1103,6 +1362,8 @@ Canvas::updateCursor()
 		}
 	} else if (hitTempoEvent(mouse_) >= 0)
 		s = Qt::PointingHandCursor;
+	else if (const int i = stripAt(mouse_); drag_ == Drag::None && i >= 0)
+		s = onStripEdge(i, mouse_) ? Qt::SizeHorCursor : Qt::OpenHandCursor;
 	if (cursor().shape() != s)
 		setCursor(s);
 }
@@ -1173,6 +1434,17 @@ Canvas::mousePressEvent(QMouseEvent* e)
 	if (col < 0) {
 		if (left)
 			doc_->clearSelection();
+		if (const int i = stripAt(mouse_); left && i >= 0) {
+			strip_ = i;
+			drag_ = onStripEdge(i, mouse_) ? Drag::StripResize : Drag::StripMove;
+			stripGrab_ = mouse_.x() - stripX_[i];
+			// it may stand elsewhere than it was put: a small window, the other strip
+			auto& strip = view_.strips[i];
+			strip.gap = std::max(0, int(std::lround((strip.left ? fieldX_ - kGutter - stripX_[i] - stripW_[i]
+																: stripX_[i] - fieldX_ - fieldW_) - kStripGap)));
+			updateCursor();
+			return;
+		}
 		if (right)
 			doc_->setRegion(0, 0);
 		return;
@@ -1280,6 +1552,7 @@ Canvas::mouseMoveEvent(QMouseEvent* e)
 	}
 	updateCursor();
 	update();
+	emit pointed();
 }
 
 void
@@ -1287,6 +1560,7 @@ Canvas::leaveEvent(QEvent*)
 {
 	hover_ = false;
 	update();
+	emit pointed();
 }
 
 void
@@ -1320,6 +1594,33 @@ Canvas::updateDrag(bool moved)
 			if (view_.downscroll)
 				f = 1. - f;
 			seek(f * songEnd(), false);
+			break;
+		}
+		case Drag::StripMove: {
+			if (!moved || !dragMoved_)
+				break;
+			auto& strip = view_.strips[strip_];
+			const int other = kStrips - 1 - strip_;
+			// it goes to the other side when its middle passes the middle of the lanes
+			const double x = mouse_.x() - stripGrab_, mid = x + stripW_[strip_] / 2.;
+			strip.left = mid < fieldX_ + fieldW_ / 2.;
+			// and past the other strip in the same way
+			if (view_.strips[other].on && view_.strips[other].left == strip.left)
+				view_.inner = (mid < stripX_[other] + stripW_[other] / 2.) == strip.left ? other : strip_;
+			layoutLanes();
+			const double gap = strip.left ? fieldX_ - kGutter - x - stripW_[strip_] : x - fieldX_ - fieldW_;
+			strip.gap = std::max(0, int(std::lround(gap - kStripGap)));
+			layoutStrips();
+			break;
+		}
+		case Drag::StripResize: {
+			if (!moved || !dragMoved_)
+				break;
+			// the edge at the lanes stays where it is
+			auto& strip = view_.strips[strip_];
+			const double w = strip.left ? stripX_[strip_] + stripW_[strip_] - mouse_.x() : mouse_.x() - stripX_[strip_];
+			strip.width = int(std::lround(std::clamp(w, kStripMin, kStripMax)));
+			layoutLanes();
 			break;
 		}
 		case Drag::Region: {
