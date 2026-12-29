@@ -294,7 +294,7 @@ main(int argc, char** argv)
 	QApplication::setStyle(QStyleFactory::create("Fusion"));
 	app.setStyleSheet(Style::sheet());
 	const QStringList args = app.arguments();
-	const QString dir = args.value(3);
+	const QString dir = QDir(args.value(3)).absolutePath(); // it is compared with paths of the editor
 	QSettings().clear();
 
 	TestServer server;
